@@ -44,6 +44,9 @@ STOP_LOSS_FRACTION = 0.80
 TRAIL_ARM_FRACTION = 1.05
 TRAIL_RETAIN_FRACTION = 0.70
 MAX_HOLD_SLOTS = 1500
+BIG_SELL_LAMPORTS = 1_500_000_000
+FLOW_FADE_WINDOW_SLOTS = 15
+FLOW_FADE_NET_SOL = -0.5
 PROBE_BUY_LAMPORTS = 12_000_000
 PROBE_MIN_RESERVE_LAMPORTS = 3 * SOL
 PROBE_TARGET_COINS = 25
@@ -298,6 +301,12 @@ class MomentumBot:
             return True
 
         # Exits take priority; neither anticipated proceeds nor slots are reused.
+        big_sells = {
+            event["mint"] for event in batch.get("events", [])
+            if event["event"] == "TradeEvent" and not event["is_buy"]
+            and event["mint"] in state.positions
+            and int(event["sol_amount"]) >= BIG_SELL_LAMPORTS
+        }
         values = {}
         for mint in sorted(state.positions):
             position = state.positions[mint]
@@ -310,7 +319,20 @@ class MomentumBot:
             trailing = (track.peak_close_value >= TRAIL_ARM_FRACTION * position.cost_lamports
                         and value <= TRAIL_RETAIN_FRACTION * track.peak_close_value)
             expired = state.slot - track.entry_slot >= MAX_HOLD_SLOTS
-            if curve is not None and not curve.complete and (track.probe or stop or trailing or expired):
+            flow_exit = False
+            if not track.probe:
+                tape = self.tapes.get(mint)
+                recent_net = sum(
+                    sol if is_buy else -sol
+                    for trade_slot, sol, is_buy, user, price in tape.trades
+                    if state.slot - FLOW_FADE_WINDOW_SLOTS <= trade_slot <= state.slot
+                ) if tape is not None else 0.0
+                flow_exit = (
+                    mint in big_sells
+                    or (recent_net < FLOW_FADE_NET_SOL and value < position.cost_lamports)
+                )
+            exit_signal = track.probe or stop or trailing or expired or flow_exit
+            if curve is not None and not curve.complete and exit_signal:
                 sell(mint, position)
 
         stats = {}
